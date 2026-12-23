@@ -43,6 +43,9 @@ finish-args:
   # portal; without this, peer-status notifications are silently
   # swallowed by the sandbox.
   - "--talk-name=org.freedesktop.Notifications"
+  # Input capture waits for the screen to be unlocked before it asks the
+  # portal for a session; asking earlier would lose the permission.
+  - "--system-talk-name=org.freedesktop.login1"
   - "--env=RUST_BACKTRACE=1"
   - "--env=RUST_LOG=mousehop=debug"
   - "--env=GTK_PATH=/app/lib/gtk-4.0"

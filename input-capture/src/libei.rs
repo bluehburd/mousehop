@@ -7,9 +7,14 @@ use ashpd::{
         },
     },
     enumflags2::BitFlags,
+    zbus,
+    zvariant::OwnedObjectPath,
 };
 use async_trait::async_trait;
-use futures::{FutureExt, StreamExt};
+use futures::{
+    FutureExt, StreamExt,
+    stream::{self, LocalBoxStream},
+};
 use reis::{
     ei::{self, handshake::ContextType},
     event::{Connection, DeviceCapability, EiEvent},
@@ -30,7 +35,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex, Once},
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     sync::{
@@ -39,6 +44,7 @@ use tokio::{
         oneshot,
     },
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -71,17 +77,112 @@ use super::{
 /// make a new EIS connection fail.
 const SESSION_RECREATE_COOLDOWN: Duration = Duration::from_millis(300);
 
-/// How often to retry arming a session while the compositor refuses it, for
-/// example because the screen is locked.
-const REARM_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Wait after a session failed, which can mean that the screen is being locked.
+///
+/// Umbriel refuses capture as soon as a lock starts, but takes up to 3 s to
+/// report the lock. Starting a session in between would cost the permission,
+/// see [`ScreenLock`].
+const SESSION_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Time for the compositor to settle after it disabled the session, changed its
+/// zones or was unlocked.
+const REARM_DELAY: Duration = Duration::from_secs(1);
 
 /// What is left to do before the barriers of the current session trigger again.
 #[derive(Clone, Copy, Debug)]
 enum Rearm {
-    /// The compositor disabled the session but kept its barriers.
+    /// The compositor disabled the session but kept its barriers. `Enable` is
+    /// harmless on a locked screen: it is ignored without an error.
     Enable,
-    /// The zones or the client edges changed, so the barriers are stale.
+    /// The zones or the client edges changed, so the barriers are stale. On a
+    /// locked screen this makes the portal close the session.
     Reconfigure,
+}
+
+/// Lock state of the desktop session, as reported by logind.
+///
+/// Compositors such as Umbriel refuse input capture on a locked screen or an
+/// inactive VT. Portal calls made at that time have lasting effects:
+/// - `GetZones` and `SetPointerBarriers` close the session.
+/// - `Start` uses up the restore token without returning a new one, so the user
+///   is asked for permission again.
+struct ScreenLock {
+    /// `None` if logind is not available. The screen then counts as unlocked.
+    session: Option<zbus::Proxy<'static>>,
+    changes: LocalBoxStream<'static, ()>,
+    /// State returned last by [`ScreenLock::changed`].
+    reported: bool,
+}
+
+impl ScreenLock {
+    async fn new() -> Self {
+        let mut lock = Self::connect().await.unwrap_or_else(|e| {
+            log::warn!("logind is unavailable, input capture may not survive a screen lock: {e}");
+            Self {
+                session: None,
+                changes: stream::pending().boxed_local(),
+                reported: false,
+            }
+        });
+        lock.reported = lock.is_locked();
+        lock
+    }
+
+    async fn connect() -> zbus::Result<Self> {
+        const LOGIN1: &str = "org.freedesktop.login1";
+        let connection = zbus::Connection::system().await?;
+        let manager = zbus::Proxy::new(
+            &connection,
+            LOGIN1,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await?;
+        // "auto" is the session of this process, or the user's graphical session
+        // if mousehop runs as a systemd user service.
+        let path: OwnedObjectPath = manager.call("GetSession", &("auto",)).await?;
+        let session = zbus::Proxy::new(
+            &connection,
+            LOGIN1,
+            path.into_inner(),
+            "org.freedesktop.login1.Session",
+        )
+        .await?;
+        // This fills the property cache, which zbus keeps up to date from here.
+        session.get_property::<bool>("LockedHint").await?;
+        let locked_hint = session.receive_property_changed::<bool>("LockedHint").await;
+        let active = session.receive_property_changed::<bool>("Active").await;
+        Ok(Self {
+            session: Some(session),
+            changes: stream::select(locked_hint.map(|_| ()), active.map(|_| ())).boxed_local(),
+            reported: false,
+        })
+    }
+
+    fn is_locked(&self) -> bool {
+        let property = |name| {
+            let session = self.session.as_ref()?;
+            session.cached_property::<bool>(name).ok().flatten()
+        };
+        capture_is_blocked(property("LockedHint"), property("Active"))
+    }
+
+    /// Waits until the screen is locked or unlocked and returns the new state.
+    async fn changed(&mut self) -> bool {
+        while self.changes.next().await.is_some() {
+            let locked = self.is_locked();
+            if locked != self.reported {
+                self.reported = locked;
+                return locked;
+            }
+        }
+        std::future::pending().await
+    }
+}
+
+/// Unknown properties do not block capture.
+fn capture_is_blocked(locked_hint: Option<bool>, active: Option<bool>) -> bool {
+    locked_hint == Some(true) || active == Some(false)
 }
 
 /// Events that change the configured client barriers.
@@ -216,6 +317,8 @@ struct BarrierConfiguration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CaptureSessionExit {
     Recreate,
+    /// The session was lost, maybe because the screen is being locked.
+    Failed,
     Terminate,
 }
 
@@ -320,26 +423,6 @@ async fn configure_barriers(
     }
 
     Ok(configuration)
-}
-
-/// Enable a session that the compositor disabled on its own.
-///
-/// The portal does not pass on the compositor's answer to `Enable`, so calling
-/// it on a locked screen looks like a success. `GetZones` does report the
-/// refusal, which is why it has to succeed first.
-async fn reenable_session(
-    input_capture: &InputCapture,
-    session: &Session<InputCapture>,
-    active_clients: &[Position],
-) -> Result<(), CaptureError> {
-    input_capture
-        .zones(session, Default::default())
-        .await?
-        .response()?;
-    if !active_clients.is_empty() {
-        input_capture.enable(session, Default::default()).await?;
-    }
-    Ok(())
 }
 
 fn apply_client_update(active_clients: &mut Vec<Position>, event: LibeiNotifyEvent) -> bool {
@@ -535,7 +618,13 @@ impl LibeiInputCapture {
     pub async fn new() -> std::result::Result<Self, LibeiCaptureCreationError> {
         let input_capture = Box::pin(InputCapture::new().await?);
         let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
-        let first_session = Some(create_session(unsafe { &*input_capture_ptr }).await?);
+        let screen_lock = ScreenLock::new().await;
+        // On a locked screen, the capture task creates the session after unlock.
+        let first_session = if screen_lock.is_locked() {
+            None
+        } else {
+            Some(create_session(unsafe { &*input_capture_ptr }).await?)
+        };
 
         let (event_tx, event_rx) = mpsc::channel(1);
         let (notify_capture, notify_rx) = mpsc::channel(1);
@@ -551,6 +640,7 @@ impl LibeiInputCapture {
             first_session,
             event_tx,
             display_layout.clone(),
+            screen_lock,
             cancellation_token.clone(),
         );
         let capture_task = tokio::task::spawn_local(capture);
@@ -570,6 +660,7 @@ impl LibeiInputCapture {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn do_capture(
     input_capture: *const InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
@@ -577,6 +668,7 @@ async fn do_capture(
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
     event_tx: Sender<(Position, CaptureEvent)>,
     display_layout: Arc<Mutex<Option<DisplayLayout>>>,
+    mut screen_lock: ScreenLock,
     cancellation_token: CancellationToken,
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
@@ -585,14 +677,25 @@ async fn do_capture(
     let input_capture = unsafe { &*input_capture };
     let mut active_clients: Vec<Position> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("barrier id must be non-zero");
-    let mut last_session_close: Option<Instant> = None;
+    let mut session_allowed_at = Instant::now();
 
     let mut zones_changed = input_capture.receive_zones_changed().await?;
 
     loop {
-        // Delay connecting to EIS until at least one client edge needs a barrier.
-        while active_clients.is_empty() {
+        // Delay connecting to EIS until at least one client edge needs a barrier
+        // and the compositor accepts input capture.
+        while active_clients.is_empty()
+            || screen_lock.is_locked()
+            || Instant::now() < session_allowed_at
+        {
             tokio::select! {
+                _ = tokio::time::sleep_until(session_allowed_at),
+                    if Instant::now() < session_allowed_at => {}
+                locked = screen_lock.changed() => {
+                    if !locked {
+                        session_allowed_at = session_allowed_at.max(Instant::now() + REARM_DELAY);
+                    }
+                }
                 _ = cancellation_token.cancelled() => {
                     log::debug!("capture task cancelled before EIS was connected");
                     if let Some(session) = session.take() {
@@ -631,16 +734,6 @@ async fn do_capture(
                 // Session recreation is reserved for a real EIS/session failure and
                 // the GNOME device-change workaround. Zone and client updates stay
                 // on the existing session below.
-                if let Some(closed_at) = last_session_close {
-                    let elapsed = closed_at.elapsed();
-                    if elapsed < SESSION_RECREATE_COOLDOWN {
-                        let remaining = SESSION_RECREATE_COOLDOWN - elapsed;
-                        log::debug!(
-                            "session recreate cooldown: waiting {remaining:?} before opening a new EIS session"
-                        );
-                        tokio::time::sleep(remaining).await;
-                    }
-                }
                 create_session(input_capture).await?.0
             }
         };
@@ -655,6 +748,7 @@ async fn do_capture(
             &mut release_capture,
             &mut capture_event,
             &mut zones_changed,
+            &mut screen_lock,
             &cancellation_token,
         )
         .await;
@@ -666,14 +760,14 @@ async fn do_capture(
         if let Err(error) = session.close().await {
             log::warn!("session.close(): {error}");
         }
-        last_session_close = Some(Instant::now());
 
-        match capture_result? {
-            CaptureSessionExit::Recreate => {
-                log::debug!("recreating input capture session after EIS/session exit");
-            }
+        let cooldown = match capture_result? {
+            CaptureSessionExit::Recreate => SESSION_RECREATE_COOLDOWN,
+            CaptureSessionExit::Failed => SESSION_FAILURE_COOLDOWN,
             CaptureSessionExit::Terminate => break Ok(()),
-        }
+        };
+        log::debug!("recreating input capture session in {cooldown:?} at the earliest");
+        session_allowed_at = Instant::now() + cooldown;
     }
 }
 
@@ -690,6 +784,7 @@ async fn do_capture_session<Z>(
     release_capture: &mut Receiver<ReleaseRequest>,
     capture_event: &mut Receiver<LibeiNotifyEvent>,
     zones_changed: &mut Z,
+    screen_lock: &mut ScreenLock,
     cancellation_token: &CancellationToken,
 ) -> Result<CaptureSessionExit, CaptureError>
 where
@@ -730,13 +825,22 @@ where
         let mut activated = input_capture.receive_activated().await?;
         let mut active_capture: Option<(Activated, Position)> = None;
         let mut rearm: Option<Rearm> = None;
-        let mut rearm_at = tokio::time::Instant::now();
-        let mut rearm_refused = false;
+        let mut rearm_at = Instant::now();
 
         loop {
-            if let Some(action) = rearm.filter(|_| rearm_at <= tokio::time::Instant::now()) {
+            let locked = screen_lock.is_locked();
+            if let Some(action) = rearm.filter(|_| !locked && rearm_at <= Instant::now()) {
+                log::debug!("arming capture session: {action:?}");
                 let result = match action {
-                    Rearm::Enable => reenable_session(input_capture, session, active_clients).await,
+                    // An active capture proves that the session is enabled.
+                    // Hyprland would never release it after another `Enable`.
+                    Rearm::Enable if active_clients.is_empty() || active_capture.is_some() => {
+                        Ok(())
+                    }
+                    Rearm::Enable => input_capture
+                        .enable(session, Default::default())
+                        .await
+                        .map_err(CaptureError::from),
                     Rearm::Reconfigure => configure_barriers(
                         input_capture,
                         session,
@@ -747,29 +851,24 @@ where
                     .await
                     .map(|configuration| barrier_configuration = configuration),
                 };
-                rearm_at = tokio::time::Instant::now() + REARM_RETRY_INTERVAL;
-                match result {
-                    Ok(()) => {
-                        log::debug!("capture session armed: {action:?}");
-                        rearm = None;
-                        rearm_refused = false;
-                    }
-                    // Keep the session: it still holds the user's permission.
-                    // If it is really gone, its EIS connection ends as well,
-                    // and that recreates the session.
-                    Err(error) => {
-                        if !rearm_refused {
-                            log::warn!(
-                                "input capture is unavailable (screen locked?), retrying: {error}"
-                            );
-                        }
-                        rearm_refused = true;
-                    }
+                if let Err(error) = result {
+                    log::warn!("input capture was refused, starting over: {error}");
+                    break Ok(CaptureSessionExit::Failed);
                 }
+                rearm = None;
             }
 
             tokio::select! {
-                _ = tokio::time::sleep_until(rearm_at), if rearm.is_some() => {}
+                _ = tokio::time::sleep_until(rearm_at), if rearm.is_some() && !locked => {}
+                locked = screen_lock.changed() => {
+                    log::debug!("screen locked: {locked}");
+                    if !locked {
+                        // An earlier `Enable` may have hit a lock that had
+                        // started but was not reported yet.
+                        rearm = rearm.or(Some(Rearm::Enable));
+                        rearm_at = Instant::now() + REARM_DELAY;
+                    }
+                }
                 signal = disabled.next() => {
                     let signal = signal.ok_or(CaptureError::DisabledClosed)?;
                     if signal.session_handle().as_str() != current_session {
@@ -781,9 +880,8 @@ where
                     current_pos.set(None);
                     let interrupted_pos = active_capture.take().map(|(_, pos)| pos);
                     emit_forced_auto_release(event_tx, interrupted_pos).await;
-                    // Do not touch `rearm_at`: it limits how often a compositor
-                    // that keeps disabling the session is asked again.
                     rearm = rearm.or(Some(Rearm::Enable));
+                    rearm_at = Instant::now() + REARM_DELAY;
                 }
                 activated = activated.next(), if active_capture.is_none() => {
                     let activated = activated.ok_or(CaptureError::ActivationClosed)?;
@@ -923,7 +1021,7 @@ where
                         changed.zone_set(),
                     );
                     rearm = Some(Rearm::Reconfigure);
-                    rearm_at = tokio::time::Instant::now();
+                    rearm_at = Instant::now() + REARM_DELAY;
                 }
                 event = capture_event.recv() => {
                     let event = event.ok_or(CaptureError::CaptureUpdatesClosed)?;
@@ -947,8 +1045,10 @@ where
                         log::debug!("recreating session for GNOME barrier-update workaround");
                         break Ok(CaptureSessionExit::Recreate);
                     }
+                    if rearm.is_none() {
+                        rearm_at = Instant::now();
+                    }
                     rearm = Some(Rearm::Reconfigure);
-                    rearm_at = tokio::time::Instant::now();
                 }
             }
         }
@@ -961,7 +1061,7 @@ where
             // active barrier. Closing the session gives the local pointer
             // back, but the outer task must also end its network epoch.
             emit_forced_auto_release(event_tx, current_pos.take()).await;
-            Ok(CaptureSessionExit::Recreate)
+            Ok(CaptureSessionExit::Failed)
         }
         result = portal_task => result,
     }
@@ -1273,6 +1373,14 @@ mod tests {
 
     const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_1/current";
     const OTHER_SESSION: &str = "/org/freedesktop/portal/desktop/session/1_1/other";
+
+    #[test]
+    fn capture_waits_for_an_unlocked_and_active_session() {
+        assert!(capture_is_blocked(Some(true), Some(true)));
+        assert!(capture_is_blocked(Some(false), Some(false)));
+        assert!(!capture_is_blocked(Some(false), Some(true)));
+        assert!(!capture_is_blocked(None, None));
+    }
 
     #[test]
     fn zone_updates_only_reconfigure_the_current_session() {
