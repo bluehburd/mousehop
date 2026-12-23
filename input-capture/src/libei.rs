@@ -1,9 +1,9 @@
 use ashpd::{
     desktop::{
-        Session,
+        PersistMode, Session,
         input_capture::{
             Activated, ActivatedBarrier, Barrier, BarrierID, Capabilities, CreateSessionOptions,
-            InputCapture, Region, ReleaseOptions, ZonesChanged,
+            InputCapture, Region, ReleaseOptions, StartOptions, ZonesChanged,
         },
     },
     enumflags2::BitFlags,
@@ -18,12 +18,17 @@ use reis::{
 use std::{
     cell::Cell,
     collections::HashMap,
-    io,
+    env, fs,
+    io::{self, Write},
     num::NonZeroU32,
-    os::unix::net::UnixStream,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+    },
+    path::PathBuf,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -40,11 +45,11 @@ use tokio_util::sync::CancellationToken;
 use futures_core::Stream;
 
 use input_event::{
-    CrossingModifier, Event,
+    CrossingModifier, Event, PointerEvent,
     display::{DisplayEdge, DisplayLayout, EdgeSegment},
 };
 
-use crate::{CaptureEvent, normalize_cursor_in_layout};
+use crate::{CaptureEvent, drop_wheel_deltas, normalize_cursor_in_layout};
 
 use super::{
     Capture as MousehopInputCapture, Position,
@@ -65,6 +70,19 @@ use super::{
 /// paths: repeated recreation can accumulate backend resources and eventually
 /// make a new EIS connection fail.
 const SESSION_RECREATE_COOLDOWN: Duration = Duration::from_millis(300);
+
+/// How often to retry arming a session while the compositor refuses it, for
+/// example because the screen is locked.
+const REARM_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What is left to do before the barriers of the current session trigger again.
+#[derive(Clone, Copy, Debug)]
+enum Rearm {
+    /// The compositor disabled the session but kept its barriers.
+    Enable,
+    /// The zones or the client edges changed, so the barriers are stale.
+    Reconfigure,
+}
 
 /// Events that change the configured client barriers.
 #[derive(Clone, Copy, Debug)]
@@ -304,6 +322,26 @@ async fn configure_barriers(
     Ok(configuration)
 }
 
+/// Enable a session that the compositor disabled on its own.
+///
+/// The portal does not pass on the compositor's answer to `Enable`, so calling
+/// it on a locked screen looks like a success. `GetZones` does report the
+/// refusal, which is why it has to succeed first.
+async fn reenable_session(
+    input_capture: &InputCapture,
+    session: &Session<InputCapture>,
+    active_clients: &[Position],
+) -> Result<(), CaptureError> {
+    input_capture
+        .zones(session, Default::default())
+        .await?
+        .response()?;
+    if !active_clients.is_empty() {
+        input_capture.enable(session, Default::default()).await?;
+    }
+    Ok(())
+}
+
 fn apply_client_update(active_clients: &mut Vec<Position>, event: LibeiNotifyEvent) -> bool {
     match event {
         LibeiNotifyEvent::Create(pos) if !active_clients.contains(&pos) => {
@@ -348,16 +386,100 @@ fn should_reconfigure_zones(
     }
 }
 
+fn capabilities() -> BitFlags<Capabilities> {
+    Capabilities::Keyboard | Capabilities::Pointer | Capabilities::Touchscreen
+}
+
+/// Get the path to the InputCapture token file
+fn get_token_file_path() -> PathBuf {
+    let cache_dir = env::var("XDG_CACHE_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = env::var("HOME").expect("HOME not set");
+            PathBuf::from(home).join(".cache")
+        });
+
+    cache_dir.join("mousehop").join("input-capture.token")
+}
+
+/// Read the InputCapture token from file
+fn read_token() -> Option<String> {
+    let token = fs::read_to_string(get_token_file_path()).ok()?;
+    // an interrupted write leaves the file empty, which is no token at all
+    Some(token.trim().to_string()).filter(|token| !token.is_empty())
+}
+
+/// Write the InputCapture token to file
+fn write_token(token: &str) -> io::Result<()> {
+    let token_path = get_token_file_path();
+    if let Some(parent) = token_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    // The token lets its holder skip the consent dialog, so keep it private.
+    // mode() only applies on create, hence set_permissions for older files.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&token_path)?;
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        log::warn!("could not restrict {}: {e}", token_path.display());
+    }
+    file.write_all(token.as_bytes())
+}
+
+/// Create a session, restoring the permission granted earlier if the portal
+/// supports it (InputCapture version 2).
 async fn create_session(
     input_capture: &InputCapture,
 ) -> std::result::Result<(Session<InputCapture>, BitFlags<Capabilities>), ashpd::Error> {
     log::debug!("creating input capture session");
-    let create_session_options = CreateSessionOptions::default().set_capabilities(
-        Capabilities::Keyboard | Capabilities::Pointer | Capabilities::Touchscreen,
-    );
-    input_capture
-        .create_session(None, create_session_options)
+    let session = match input_capture.create_session2(Default::default()).await {
+        Ok(session) => session,
+        Err(ashpd::Error::RequiresVersion(required, current)) => {
+            // sessions can be recreated often, so only log this once
+            static LOGGED: Once = Once::new();
+            LOGGED.call_once(|| {
+                log::info!(
+                    "InputCapture portal is v{current}, persistence needs v{required}: permission cannot be remembered"
+                )
+            });
+            let options = CreateSessionOptions::default().set_capabilities(capabilities());
+            return input_capture.create_session(None, options).await;
+        }
+        Err(e) => return Err(e),
+    };
+
+    log::debug!("starting input capture session");
+    let options = StartOptions::default()
+        .set_capabilities(capabilities())
+        .set_persist_mode(PersistMode::ExplicitlyRevoked)
+        .set_restore_token(read_token());
+    let response = match input_capture
+        .start(&session, None, options)
         .await
+        .and_then(|request| request.response())
+    {
+        Ok(response) => response,
+        Err(e) => {
+            // ashpd's Session has no Drop, so an unclosed one stays on the bus
+            if let Err(close_err) = session.close().await {
+                log::warn!("session.close(): {close_err}");
+            }
+            return Err(e);
+        }
+    };
+
+    // The restore token is only valid once, we need to re-save it each time
+    if let Some(token) = response.restore_token() {
+        if let Err(e) = write_token(token) {
+            log::warn!("failed to save InputCapture token: {e}");
+        }
+    }
+    Ok((session, response.capabilities()))
 }
 
 async fn connect_to_eis(
@@ -389,6 +511,7 @@ async fn libei_event_handler(
     release_session: Arc<Notify>,
     current_pos: Rc<Cell<Option<Position>>>,
 ) -> Result<(), CaptureError> {
+    let mut scroll_frame = vec![];
     loop {
         let ei_event = ei_event_stream
             .next()
@@ -396,7 +519,15 @@ async fn libei_event_handler(
             .ok_or(CaptureError::EndOfStream)??;
         log::trace!("from ei: {ei_event:?}");
         let client = current_pos.get();
-        handle_ei_event(ei_event, client, &context, &event_tx, &release_session).await?;
+        handle_ei_event(
+            ei_event,
+            client,
+            &context,
+            &event_tx,
+            &release_session,
+            &mut scroll_frame,
+        )
+        .await?;
     }
 }
 
@@ -571,6 +702,9 @@ where
     // retain this EIS connection across Enable/Disable cycles.
     let (context, _connection, ei_event_stream) = connect_to_eis(input_capture, session).await?;
 
+    // Subscribe before the session is first enabled so no signal is missed.
+    let mut disabled = input_capture.receive_disabled().await?;
+
     let mut barrier_configuration = configure_barriers(
         input_capture,
         session,
@@ -595,9 +729,62 @@ where
     let portal_task = async {
         let mut activated = input_capture.receive_activated().await?;
         let mut active_capture: Option<(Activated, Position)> = None;
+        let mut rearm: Option<Rearm> = None;
+        let mut rearm_at = tokio::time::Instant::now();
+        let mut rearm_refused = false;
 
         loop {
+            if let Some(action) = rearm.filter(|_| rearm_at <= tokio::time::Instant::now()) {
+                let result = match action {
+                    Rearm::Enable => reenable_session(input_capture, session, active_clients).await,
+                    Rearm::Reconfigure => configure_barriers(
+                        input_capture,
+                        session,
+                        active_clients,
+                        display_layout,
+                        next_barrier_id,
+                    )
+                    .await
+                    .map(|configuration| barrier_configuration = configuration),
+                };
+                rearm_at = tokio::time::Instant::now() + REARM_RETRY_INTERVAL;
+                match result {
+                    Ok(()) => {
+                        log::debug!("capture session armed: {action:?}");
+                        rearm = None;
+                        rearm_refused = false;
+                    }
+                    // Keep the session: it still holds the user's permission.
+                    // If it is really gone, its EIS connection ends as well,
+                    // and that recreates the session.
+                    Err(error) => {
+                        if !rearm_refused {
+                            log::warn!(
+                                "input capture is unavailable (screen locked?), retrying: {error}"
+                            );
+                        }
+                        rearm_refused = true;
+                    }
+                }
+            }
+
             tokio::select! {
+                _ = tokio::time::sleep_until(rearm_at), if rearm.is_some() => {}
+                signal = disabled.next() => {
+                    let signal = signal.ok_or(CaptureError::DisabledClosed)?;
+                    if signal.session_handle().as_str() != current_session {
+                        continue;
+                    }
+                    // Sent on screen lock, suspend and input device changes.
+                    // The compositor has already ended an active capture.
+                    log::info!("compositor disabled input capture; enabling it again");
+                    current_pos.set(None);
+                    let interrupted_pos = active_capture.take().map(|(_, pos)| pos);
+                    emit_forced_auto_release(event_tx, interrupted_pos).await;
+                    // Do not touch `rearm_at`: it limits how often a compositor
+                    // that keeps disabling the session is asked again.
+                    rearm = rearm.or(Some(Rearm::Enable));
+                }
                 activated = activated.next(), if active_capture.is_none() => {
                     let activated = activated.ok_or(CaptureError::ActivationClosed)?;
                     log::debug!("activated: {activated:?}");
@@ -735,13 +922,8 @@ where
                         "reconfiguring barriers in-place after zone update {:?}",
                         changed.zone_set(),
                     );
-                    barrier_configuration = configure_barriers(
-                        input_capture,
-                        session,
-                        active_clients,
-                        display_layout,
-                        next_barrier_id,
-                    ).await?;
+                    rearm = Some(Rearm::Reconfigure);
+                    rearm_at = tokio::time::Instant::now();
                 }
                 event = capture_event.recv() => {
                     let event = event.ok_or(CaptureError::CaptureUpdatesClosed)?;
@@ -765,13 +947,8 @@ where
                         log::debug!("recreating session for GNOME barrier-update workaround");
                         break Ok(CaptureSessionExit::Recreate);
                     }
-                    barrier_configuration = configure_barriers(
-                        input_capture,
-                        session,
-                        active_clients,
-                        display_layout,
-                        next_barrier_id,
-                    ).await?;
+                    rearm = Some(Rearm::Reconfigure);
+                    rearm_at = tokio::time::Instant::now();
                 }
             }
         }
@@ -916,6 +1093,7 @@ async fn handle_ei_event(
     context: &ei::Context,
     event_tx: &Sender<(Position, CaptureEvent)>,
     release_session: &Notify,
+    scroll_frame: &mut Vec<PointerEvent>,
 ) -> Result<(), CaptureError> {
     match ei_event {
         EiEvent::SeatAdded(s) => {
@@ -963,13 +1141,31 @@ async fn handle_ei_event(
             return Err(CaptureError::Disconnected(format!("{:?}", d.reason)));
         }
         _ => {
-            if let Some(pos) = current_client {
-                for event in Event::from_ei_event(ei_event) {
-                    event_tx
-                        .send((pos, CaptureEvent::Input(event)))
-                        .await
-                        .expect("no channel");
+            let Some(pos) = current_client else {
+                scroll_frame.clear();
+                return Ok(());
+            };
+            // Scroll events wait for the end of their frame, because only the
+            // complete frame tells a wheel step from touchpad scrolling.
+            let frame_complete = matches!(ei_event, EiEvent::Frame(_));
+            let mut events = vec![];
+            for event in Event::from_ei_event(ei_event) {
+                match event {
+                    Event::Pointer(
+                        scroll @ (PointerEvent::Axis { .. } | PointerEvent::AxisDiscrete120 { .. }),
+                    ) => scroll_frame.push(scroll),
+                    event => events.push(event),
                 }
+            }
+            if frame_complete {
+                drop_wheel_deltas(scroll_frame);
+                events.extend(scroll_frame.drain(..).map(Event::Pointer));
+            }
+            for event in events {
+                event_tx
+                    .send((pos, CaptureEvent::Input(event)))
+                    .await
+                    .expect("no channel");
             }
         }
     }

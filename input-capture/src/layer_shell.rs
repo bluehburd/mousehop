@@ -73,7 +73,7 @@ use input_event::{
     scancode,
 };
 
-use crate::{CaptureError, CaptureEvent, normalize_cursor_in_layout};
+use crate::{CaptureError, CaptureEvent, drop_wheel_deltas, normalize_cursor_in_layout};
 
 use super::{
     Capture, Position,
@@ -150,7 +150,8 @@ struct State {
     qh: QueueHandle<Self>,
     pending_events: VecDeque<(Position, CaptureEvent)>,
     outputs: Vec<Output>,
-    scroll_discrete_pending: bool,
+    /// Scroll events of the current `wl_pointer` frame.
+    scroll_frame: Vec<PointerEvent>,
 }
 
 struct Inner {
@@ -461,7 +462,7 @@ impl LayerShellInputCapture {
             read_guard: None,
             pending_events: VecDeque::new(),
             outputs: vec![],
-            scroll_discrete_pending: false,
+            scroll_frame: Vec::new(),
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -1115,55 +1116,41 @@ impl Dispatch<WlPointer, ()> for State {
                     })),
                 ));
             }
+            // Each axisvalue120 event is coupled with a corresponding axis
+            // event, but their order depends on the compositor. Collect both
+            // until the frame is complete, so the axis event can be ignored to
+            // not duplicate the scrolling.
             wl_pointer::Event::Axis { time, axis, value } => {
-                if app.pointer_lock.is_none() {
-                    app.scroll_discrete_pending = false;
-                    return;
-                }
-                let Some(window) = app.focused.as_ref() else {
-                    app.scroll_discrete_pending = false;
-                    log::debug!("dropping pointer axis queued after capture lost focus");
-                    return;
-                };
-                if app.scroll_discrete_pending {
-                    // each axisvalue120 event is coupled with
-                    // a corresponding axis event, which needs to
-                    // be ignored to not duplicate the scrolling
-                    app.scroll_discrete_pending = false;
-                } else {
-                    app.pending_events.push_back((
-                        window.pos,
-                        CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
-                            time,
-                            axis: u32::from(axis) as u8,
-                            value,
-                            momentum: false,
-                        })),
-                    ));
-                }
+                app.scroll_frame.push(PointerEvent::Axis {
+                    time,
+                    axis: u32::from(axis) as u8,
+                    value,
+                    momentum: false,
+                });
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                if app.pointer_lock.is_none() {
-                    app.scroll_discrete_pending = false;
-                    return;
-                }
-                let Some(window) = app.focused.as_ref() else {
-                    log::debug!("dropping discrete pointer axis queued after capture lost focus");
-                    return;
-                };
-                app.scroll_discrete_pending = true;
-                app.pending_events.push_back((
-                    window.pos,
-                    CaptureEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 {
-                        axis: u32::from(axis) as u8,
-                        value: value120,
-                    })),
-                ));
+                app.scroll_frame.push(PointerEvent::AxisDiscrete120 {
+                    axis: u32::from(axis) as u8,
+                    value: value120,
+                });
             }
             wl_pointer::Event::Frame => {
                 // TODO properly handle frame events
                 // we simply insert a frame event on the client side
                 // after each event for now
+                let mut scroll_frame = std::mem::take(&mut app.scroll_frame);
+                if app.pointer_lock.is_none() || scroll_frame.is_empty() {
+                    return;
+                }
+                let Some(window) = app.focused.as_ref() else {
+                    log::debug!("dropping pointer axis queued after capture lost focus");
+                    return;
+                };
+                drop_wheel_deltas(&mut scroll_frame);
+                for event in scroll_frame {
+                    app.pending_events
+                        .push_back((window.pos, CaptureEvent::Input(Event::Pointer(event))));
+                }
             }
             _ => {}
         }

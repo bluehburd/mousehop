@@ -635,9 +635,18 @@ impl VirtualInput {
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         let axis: Axis = (axis as u32).try_into()?;
-                        self.pointer
-                            .axis_discrete(now, axis, value as f64 / 8., value / 120);
-                        self.pointer.axis_source(AxisSource::Wheel);
+                        let delta = value as f64 / 8.;
+                        if value % 120 == 0 {
+                            self.pointer.axis_discrete(now, axis, delta, value / 120);
+                            self.pointer.axis_source(AxisSource::Wheel);
+                        } else {
+                            // axis_discrete only carries whole wheel clicks.
+                            // For the partial clicks of a high-resolution wheel
+                            // it would announce a wheel event of zero clicks,
+                            // which Hyprland rounds back to full steps.
+                            self.pointer.axis(now, axis, delta);
+                            self.pointer.axis_source(AxisSource::Continuous);
+                        }
                         self.pointer.frame();
                     }
                 }

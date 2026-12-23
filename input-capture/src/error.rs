@@ -31,6 +31,8 @@ pub enum CaptureError {
     CaptureUpdatesClosed,
     #[error("zone update stream closed unexpectedly")]
     ZonesChangedClosed,
+    #[error("disabled stream closed unexpectedly")]
+    DisabledClosed,
     #[error("libei stream was closed")]
     EndOfStream,
     #[error("io error: `{0}`")]

@@ -304,6 +304,30 @@ fn scale_motion(dx: f64, dy: f64, sensitivity: f64) -> (f64, f64) {
     (dx * sensitivity, dy * sensitivity)
 }
 
+/// Drop the smooth deltas that belong to a wheel step in the same frame.
+///
+/// Compositors describe one wheel step twice, as a discrete step and as the
+/// equivalent smooth delta, in either order. Forwarding both scrolls twice, and
+/// the delta is replayed as touchpad scrolling, which applications apply as a
+/// hard jump instead of animating it like a wheel step.
+#[cfg(all(
+    unix,
+    any(feature = "libei", feature = "layer_shell"),
+    not(target_os = "macos")
+))]
+fn drop_wheel_deltas(frame: &mut Vec<PointerEvent>) {
+    let wheel_axes: Vec<u8> = frame
+        .iter()
+        .filter_map(|event| match event {
+            PointerEvent::AxisDiscrete120 { axis, .. } => Some(*axis),
+            _ => None,
+        })
+        .collect();
+    frame.retain(
+        |event| !matches!(event, PointerEvent::Axis { axis, .. } if wheel_axes.contains(axis)),
+    );
+}
+
 pub(crate) fn normalize_cursor_in_layout(
     layout: &DisplayLayout,
     cursor: (i32, i32),
@@ -1415,6 +1439,42 @@ mod tests {
     ))]
     use super::{automatic_backend_order, desktop_is_hyprland};
     use input_event::display::DisplayLayout;
+
+    #[cfg(all(
+        unix,
+        any(feature = "libei", feature = "layer_shell"),
+        not(target_os = "macos")
+    ))]
+    #[test]
+    fn wheel_steps_drop_only_the_smooth_delta_of_their_own_axis() {
+        use super::drop_wheel_deltas;
+        use input_event::PointerEvent::{Axis, AxisDiscrete120};
+
+        let delta = |axis, value| Axis {
+            time: 0,
+            axis,
+            value,
+            momentum: false,
+        };
+        let step = |axis| AxisDiscrete120 { axis, value: 120 };
+
+        // Umbriel and Hyprland send the delta first, wlroots the step.
+        for mut frame in [
+            vec![delta(0, 15.0), step(0)],
+            vec![step(0), delta(0, 15.0)],
+        ] {
+            drop_wheel_deltas(&mut frame);
+            assert_eq!(frame, vec![step(0)]);
+        }
+
+        let mut both_axes = vec![delta(0, 15.0), step(0), delta(1, 3.5)];
+        drop_wheel_deltas(&mut both_axes);
+        assert_eq!(both_axes, vec![step(0), delta(1, 3.5)]);
+
+        let mut touchpad = vec![delta(0, 1.5), delta(1, -0.5)];
+        drop_wheel_deltas(&mut touchpad);
+        assert_eq!(touchpad, vec![delta(0, 1.5), delta(1, -0.5)]);
+    }
 
     #[test]
     fn cursor_model_uses_receiver_sensitivity_on_both_axes() {
